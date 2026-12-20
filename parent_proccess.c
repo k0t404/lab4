@@ -1,169 +1,127 @@
-#include <stdint.h>
-#include <unistd.h>
-#include <stdlib.h>
-#include <fcntl.h>
-#include <string.h>
-#include <errno.h>
-#include <sys/wait.h>
-#include <sys/mman.h>
-#include <semaphore.h>
-
+#define _POSIX_C_SOURCE 200809L
 #include "shm_common.h"
 
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 
-static char CHILD_PROGRAMM_NAME[] = "child_proccess";
-
-
-static void die(const char *msg) {
-    int saved = errno;
-    write(STDERR_FILENO, msg, strlen(msg));
-    write(STDERR_FILENO, ": ", 2);
-    const char *err = strerror(saved);
-    write(STDERR_FILENO, err, strlen(err));
-    write(STDERR_FILENO, "\n", 1);
-    exit(EXIT_FAILURE);
+static int open_input(void)
+{
+    char *name = NULL;
+    size_t size = 0;
+    if (getline(&name, &size, stdin) < 0) {
+        if (feof(stdin))
+            fprintf(stderr, "Expected a file name\n");
+        else
+            perror("getline");
+        free(name);
+        return -1;
+    }
+    name[strcspn(name, "\r\n")] = '\0';
+    int fd = open(name, O_RDONLY);
+    if (fd < 0)
+        perror(name);
+    free(name);
+    return fd;
 }
 
-
-static int uint_to_string(char *buf, int buf_size, unsigned int num) {
-    if (buf_size < 1) return 0;
-
-    char temp[32];
-    int pos = 0;
-
-    if (num == 0) {
-        temp[pos++] = '0';
-    } else {
-        while (num > 0) {
-            temp[pos++] = '0' + (num % 10);
-            num /= 10;
-        }
+static int open_output(void)
+{
+    char name[64];
+    snprintf(name, sizeof(name), "/lab4_%ld", (long)getpid());
+    int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd < 0) {
+        perror("shm_open");
+        return -1;
     }
-
-    int buf_pos = 0;
-
-    for (int i = pos - 1; i >= 0 && buf_pos < buf_size - 1; i--) {
-        buf[buf_pos++] = temp[i];
+    if (shm_unlink(name) < 0) {
+        perror("shm_unlink");
+        close_fd(fd);
+        return -1;
     }
-
-    buf[buf_pos] = '\0';
-
-    return buf_pos;
+    return fd;
 }
 
-
-static void build_name(char *buf, int buf_size, const char *prefix, unsigned int num) {
-    int i = 0;
-
-    while (prefix[i] != '\0' && i < buf_size - 1) {
-        buf[i] = prefix[i];
-        i++;
+static void launch(int input, int output)
+{
+    if (dup2(input, STDIN_FILENO) < 0 || dup2(output, STDOUT_FILENO) < 0) {
+        perror("dup2");
+        _exit(1);
     }
-
-    uint_to_string(buf + i, buf_size - i, num);
+    if (close_fd(input) < 0 || close_fd(output) < 0)
+        _exit(1);
+    execl("./child_proccess", "child_proccess", (char *)NULL);
+    perror("execl");
+    _exit(1);
 }
 
+static int show_results(int output)
+{
+    struct stat info;
+    if (fstat(output, &info) < 0) {
+        perror("fstat");
+        return 1;
+    }
+    if (info.st_size == 0)
+        return 0;
 
-int main(int argc, char **argv) {
-    if (argc < 2) {
-        const char msg[] = "usage: parent_proccess <file>\n";
-        write(STDERR_FILENO, msg, sizeof(msg) - 1);
-        exit(EXIT_FAILURE);
+    size_t size = info.st_size;
+    char *data = mmap(NULL, size, PROT_READ, MAP_SHARED, output, 0);
+    if (data == MAP_FAILED) {
+        perror("mmap");
+        return 1;
+    }
+    int error = fwrite(data, 1, size, stdout) != size || fflush(stdout) == EOF;
+    if (error)
+        perror("stdout");
+    if (unmap(data, size) < 0)
+        error = 1;
+    return error;
+}
+
+int main(void)
+{
+    int input = open_input();
+    if (input < 0)
+        return 1;
+    int output = open_output();
+    if (output < 0) {
+        close_fd(input);
+        return 1;
     }
 
-    const char *filename = argv[1];
-
-    if (access(filename, R_OK) == -1) {
-        die("access");
+    pid_t child = fork();
+    if (child == 0)
+        launch(input, output);
+    if (child < 0) {
+        perror("fork");
+        close_fd(input);
+        close_fd(output);
+        return 1;
     }
 
-    char shm_name[64];
-    char sem_name[64];
+    fprintf(stderr, "Parent PID: %ld, child PID: %ld\n", (long)getpid(), (long)child);
+    int error = close_fd(input) < 0;
+    int status;
+    pid_t result;
+    do {
+        result = waitpid(child, &status, 0);
+    } while (result < 0 && errno == EINTR);
 
-    const pid_t pid = getpid();
-    build_name(shm_name, sizeof(shm_name), "/lab3_shm_", (unsigned int)pid);
-    build_name(sem_name, sizeof(sem_name), "/lab3_sem_", (unsigned int)pid);
-
-    shm_unlink(shm_name);
-    sem_unlink(sem_name);
-
-    int shm = shm_open(shm_name, O_RDWR | O_CREAT | O_EXCL, 0600);
-    if (shm == -1) {
-        die("shm_open");
+    if (result < 0) {
+        perror("waitpid");
+        error = 1;
+    } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "Child process failed\n");
+        error = 1;
+    } else if (show_results(output) != 0) {
+        error = 1;
     }
 
-    if (ftruncate(shm, sizeof(shm_t)) == -1) {
-        die("ftruncate");
-    }
-
-    shm_t *shm_ptr = mmap(NULL, sizeof(shm_t), PROT_READ | PROT_WRITE, MAP_SHARED, shm, 0);
-    if (shm_ptr == MAP_FAILED) {
-        die("mmap");
-    }
-
-    shm_ptr->length = 0;
-
-    sem_t *sem = sem_open(sem_name, O_CREAT | O_EXCL, 0600, 1);
-    if (sem == SEM_FAILED) {
-        die("sem_open");
-    }
-
-    const pid_t child = fork();
-
-    switch (child) {
-        case -1: {
-            die("fork");
-        } break;
-
-        case 0: {
-            char *const args[] = {
-                CHILD_PROGRAMM_NAME,
-                (char *)filename,
-                shm_name,
-                sem_name,
-                NULL
-            };
-
-            execv("./child_proccess", args);
-            die("execv");
-        } break;
-
-        default: {
-            for (;;) {
-                if (sem_wait(sem) == -1) {
-                    die("sem_wait");
-                }
-
-                uint32_t len = shm_ptr->length;
-
-                if (len == UINT32_MAX) {
-                    if (sem_post(sem) == -1) {
-                        die("sem_post");
-                    }
-                    break;
-                }
-
-                if (len > 0) {
-                    if (write(STDOUT_FILENO, shm_ptr->data, len) == -1) {
-                        die("write");
-                    }
-                    shm_ptr->length = 0;
-                }
-
-                if (sem_post(sem) == -1) {
-                    die("sem_post");
-                }
-            }
-
-            waitpid(child, NULL, 0);
-        } break;
-    }
-
-    sem_close(sem);
-    sem_unlink(sem_name);
-    munmap(shm_ptr, sizeof(shm_t));
-    close(shm);
-    shm_unlink(shm_name);
-
-    return 0;
+    if (close_fd(output) < 0)
+        error = 1;
+    return error;
 }
